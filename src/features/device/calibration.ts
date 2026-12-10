@@ -121,7 +121,7 @@ export type DeviceCalibrationValues = {
 
 /** One measure of the device's sensor stabiliser (firmware >= 2.3), as logged in `model`. */
 export type CalibrationModelPart = {
-  type: 'default' | 'single' | 'regression';
+  type: 'default' | 'single' | 'regression' | 'piecewise';
   slope: number;
   intercept: number;
   rmse: number | null;

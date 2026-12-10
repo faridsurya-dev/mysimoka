@@ -93,6 +93,8 @@ const RESULT_MESSAGES: Record<string, string> = {
   busy: 'Alat masih memproses perintah sebelumnya. Tunggu sebentar lalu coba lagi.',
   unknown_command: 'Firmware alat tidak mengenal perintah ini. Perbarui firmware.',
   points_full: 'Titik kalibrasi sudah penuh (maks. 10). Hapus titik lama dulu.',
+  bad_point:
+    'Titik ditolak: hasil alat jauh dari kalibrasi (mungkin Tare ditekan saat masih ada beban). Kosongkan timbangan, tekan Tare, lalu ulangi.',
   timeout: 'Alat tidak menjawab. Coba lagi.',
   write_failed: 'Perintah gagal dikirim ke alat.',
   not_connected: 'Alat tidak terhubung.',
@@ -176,6 +178,8 @@ function describeModel(measure: CalibrationMeasure, part: CalibrationModelPart) 
   switch (part.type) {
     case 'regression':
       return `Regresi linier dari ${part.points.length} titik.${errorText}`;
+    case 'piecewise':
+      return `Garis antar ${part.points.length} titik (sensor Sharp): mengikuti lengkung sensor.${errorText}`;
     case 'single':
       return measure === 'weight'
         ? `${part.points.length} titik, beban acuan belum cukup berbeda (min. 10 kg) untuk regresi: dihitung lewat titik nol.${errorText}`
@@ -766,8 +770,8 @@ function TrainingSection({
       {part ? (
         <InlineAlert
           message={describeModel(measure, part)}
-          title={part.type === 'regression' ? 'Penstabil aktif' : 'Penstabil belum lengkap'}
-          tone={part.type === 'regression' ? 'success' : 'info'}
+          title={part.type === 'regression' || part.type === 'piecewise' ? 'Penstabil aktif' : 'Penstabil belum lengkap'}
+          tone={part.type === 'regression' || part.type === 'piecewise' ? 'success' : 'info'}
         />
       ) : (
         <Text style={styles.caption}>Membaca model dari alat…</Text>

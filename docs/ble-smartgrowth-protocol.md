@@ -203,6 +203,7 @@ little-endian. Notify saat perintah mulai (flag busy) dan saat selesai (`seq` na
 | `0x07` | busy: perintah sebelumnya masih berjalan |
 | `0x08` | perintah tidak dikenal |
 | `0x09` | titik penuh (maks. 10 per jenis), hapus titik dulu (fw ≥ 2.3) |
+| `0x0A` | titik berat ditolak: hitungan/kg di luar 0,5–2× faktor terkalibrasi, mis. tare ditekan saat beban masih di atas (fw ≥ 2.3.1) |
 | `0xFF` | belum ada perintah sejak boot |
 
 fw ≥ 2.3: faktor (9–12) = `1 / slope` model berat, offset tinggi (13–16) = intercept model tinggi
@@ -229,6 +230,9 @@ flash (maks. 10 per jenis). Jenis model:
 | 0 default | belum ada titik | faktor/offset tersimpan (kalibrasi 1 titik lama, juga firmware < 2.3) |
 | 1 single | 1 titik, atau acuan terlalu rapat (berat < 10 kg, tinggi < 20 cm), atau slope tinggi di luar 0,8–1,2 | berat: lewat titik nol (slope = Σxy/Σx²); tinggi: slope fisik ±1, offset = rata-rata |
 | 2 regression | ≥ 2 titik dengan sebaran cukup | slope + intercept least squares; berat: titik nol tare (0 hitungan = 0 kg) ikut sebagai jangkar supaya rentang ringan (anak) tidak melenceng bila titik hanya dari beban berat |
+| 3 piecewise | fw ≥ 2.3.1, tinggi dengan sensor Sharp, ≥ 3 titik (setelah titik yang jaraknya < 5 cm digabung) dan tiap segmen slope 0,5–2,0 | garis lurus antar titik bertetangga (diurutkan menurut jarak, segmen ujung diperpanjang): mengikuti lengkung keluaran Sharp. Slope/intercept di frame = regresi least squares (tren), RMSE = dari model garis antar titik |
+
+fw ≥ 2.3.1, sensor Sharp: batas slope tinggi 0,5–2,0 (VL53L0X tetap 0,8–1,2), karena kurva datasheet Sharp umum dan skala satu sensor/ADC ESP32 bisa meleset puluhan persen.
 
 Isi (little-endian, ≤ 193 byte; dibaca dengan long read, tidak di-notify. Aplikasi membaca
 ulang setelah notify §6b):

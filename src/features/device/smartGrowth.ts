@@ -247,6 +247,7 @@ export const SMARTGROWTH_CALIBRATION_RESULTS: Record<number, string> = {
   0x07: 'busy',
   0x08: 'unknown_command',
   0x09: 'points_full',
+  0x0a: 'bad_point',
   0xff: 'none',
 };
 
@@ -321,9 +322,45 @@ export function parseSmartGrowthCalibrationBase64(base64Value: string) {
 }
 
 /** default: no points (factory / single factor) · single: offset only · regression: slope + intercept. */
-export type SmartGrowthModelType = 'default' | 'single' | 'regression';
+export type SmartGrowthModelType = 'default' | 'single' | 'regression' | 'piecewise';
 
-const MODEL_TYPES: SmartGrowthModelType[] = ['default', 'single', 'regression'];
+const MODEL_TYPES: SmartGrowthModelType[] = ['default', 'single', 'regression', 'piecewise'];
+
+/** Same as firmware 2.3.1 (Sharp): knots sorted by distance, neighbours < 5 cm apart averaged. */
+const PIECE_MERGE_CM = 5;
+
+/** Height on the line through the nearest knots (end segments extended), like the firmware. */
+export function piecewiseHeight(points: Array<{ distanceCm: number; referenceCm: number }>, distanceCm: number) {
+  const sorted = [...points].sort((a, b) => a.distanceCm - b.distanceCm);
+  const knots: Array<{ d: number; h: number }> = [];
+  let sumD = 0;
+  let sumH = 0;
+  let group = 0;
+  for (const point of sorted) {
+    if (group > 0 && point.distanceCm - sumD / group >= PIECE_MERGE_CM) {
+      knots.push({ d: sumD / group, h: sumH / group });
+      sumD = 0;
+      sumH = 0;
+      group = 0;
+    }
+    sumD += point.distanceCm;
+    sumH += point.referenceCm;
+    group += 1;
+  }
+  if (group > 0) {
+    knots.push({ d: sumD / group, h: sumH / group });
+  }
+  if (knots.length < 2) {
+    return null;
+  }
+  let i = 1;
+  while (i < knots.length - 1 && distanceCm > knots[i].d) {
+    i += 1;
+  }
+  const a = knots[i - 1];
+  const b = knots[i];
+  return a.h + ((b.h - a.h) * (distanceCm - a.d)) / (b.d - a.d);
+}
 
 export type SmartGrowthLinearModel = {
   type: SmartGrowthModelType;
@@ -402,6 +439,11 @@ export function parseSmartGrowthModel(bytes: Uint8Array): SmartGrowthModelState 
       referenceCm: readFloat32LE(bytes, offset + 4),
       predictedCm: height.slope * distanceCm + height.intercept,
     });
+  }
+  if (height.type === 'piecewise') {
+    for (const point of heightPoints) {
+      point.predictedCm = piecewiseHeight(heightPoints, point.distanceCm) ?? point.predictedCm;
+    }
   }
   return {
     version: bytes[0],

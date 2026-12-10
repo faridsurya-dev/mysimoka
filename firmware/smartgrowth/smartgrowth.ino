@@ -26,6 +26,13 @@
  * 0x23/0x24/0x25, model + points on the Model characteristic 519e0007), so
  * retraining needs no USB cable.
  *
+ * 2.3.1: a weight point whose counts-per-kg is far from the calibrated factor
+ * is refused (CAL_ERR_BAD_POINT; e.g. tare pressed with the load still on).
+ * Sharp height: wider slope limits (its datasheet curve is generic, the scale
+ * of one sensor can be off by tens of %) and with >= 3 spread points the
+ * height follows straight lines between neighbouring points (MODEL_PIECEWISE),
+ * which also follows the curvature of the Sharp output.
+ *
  * Board: "ESP32 Dev Module" (ESP32 DevKit V1, ESP32-WROOM-32).
  * Libraries (Arduino Library Manager):
  *   - NimBLE-Arduino (h2zero) 2.x
@@ -114,7 +121,7 @@
 
 #define FW_MAJOR 2
 #define FW_MINOR 3
-#define FW_PATCH 0
+#define FW_PATCH 1
 // Serial number in Device Info. Empty = "SG-" + last 3 bytes of the MAC.
 #define SERIAL_NUMBER ""
 
@@ -182,6 +189,7 @@
 #define CAL_ERR_BUSY 0x07           // another calibration command is still running
 #define CAL_ERR_UNKNOWN 0x08
 #define CAL_ERR_FULL 0x09           // all point slots are used, delete one first
+#define CAL_ERR_BAD_POINT 0x0A      // weight point far off the calibrated factor (tare with load on?)
 #define CAL_NONE 0xFF               // no command since boot
 
 // Sensor stabiliser model (Model characteristic, read; refreshed after every
@@ -200,6 +208,8 @@
 #define MODEL_DEFAULT 0     // no points: factory factor / saved single-point values
 #define MODEL_SINGLE 1      // points too close together: fixed slope, offset fitted
 #define MODEL_REGRESSION 2  // least squares slope + intercept
+#define MODEL_PIECEWISE 3   // Sharp height, >= 3 points: lines between neighbouring points;
+                            // slope/intercept on the Model characteristic = least squares fit
 #define MAX_CAL_POINTS 10
 #define POINT_KIND_WEIGHT 1
 #define POINT_KIND_HEIGHT 2
@@ -212,6 +222,17 @@
 // linear, its scale error is a few %); the single model is used instead.
 #define HEIGHT_SLOPE_MIN 0.8f
 #define HEIGHT_SLOPE_MAX 1.2f
+// Sharp GP2Y0A02: the distance comes from the generic datasheet curve, one
+// sensor (and the ESP32 ADC) can be off by tens of % -> wider limits, and the
+// piecewise model when there are enough points.
+#define SHARP_SLOPE_MIN 0.5f
+#define SHARP_SLOPE_MAX 2.0f
+#define SHARP_PIECEWISE_MIN_POINTS 3
+#define SHARP_SEGMENT_MIN_CM 5.0f   // neighbours closer than this (in distance) are merged
+// A weight point is accepted only when its counts per kg are within this ratio
+// of the calibrated factor (one load cell does not change its scale by 2x).
+#define WEIGHT_POINT_MIN_RATIO 0.5f
+#define WEIGHT_POINT_MAX_RATIO 2.0f
 
 #define WEIGHT_MIN_KG 2.0f
 #define WEIGHT_MAX_KG 200.0f
@@ -288,6 +309,10 @@ uint8_t weightPointCount = 0;
 HeightPoint heightPoints[MAX_CAL_POINTS];
 uint8_t heightPointCount = 0;
 LinearModel weightModel = {MODEL_DEFAULT, 1.0f / DEFAULT_CAL_FACTOR, 0, NAN};
+// MODEL_PIECEWISE: knots sorted by distance (merged when closer than SHARP_SEGMENT_MIN_CM).
+float pieceDistance[MAX_CAL_POINTS];
+float pieceHeight[MAX_CAL_POINTS];
+uint8_t pieceCount = 0;
 LinearModel heightModel = {MODEL_DEFAULT, -1.0f, DEFAULT_HEIGHT_OFFSET_CM, NAN};
 
 NimBLECharacteristic* weightMeasurementChar = nullptr;  // 0x2A9D
@@ -537,6 +562,56 @@ static void rebuildWeightModel() {
   weightCalibrated = factorCalibrated || n > 0;
 }
 
+// Knots for MODEL_PIECEWISE: points sorted by distance, neighbours closer than
+// SHARP_SEGMENT_MIN_CM averaged. false (pieceCount = 0) when fewer than 3 knots
+// remain or a segment slope is outside [slopeMin, slopeMax] (bad point).
+static bool buildPieces(const double* x, const double* y, uint8_t n, float slopeMin, float slopeMax) {
+  uint8_t order[MAX_CAL_POINTS];
+  for (int i = 0; i < n; i++) order[i] = i;
+  for (int i = 1; i < n; i++) {  // insertion sort by distance
+    uint8_t k = order[i];
+    int j = i - 1;
+    while (j >= 0 && x[order[j]] > x[k]) { order[j + 1] = order[j]; j--; }
+    order[j + 1] = k;
+  }
+  uint8_t count = 0;
+  float sumD = 0, sumH = 0;
+  int group = 0;
+  for (int i = 0; i < n; i++) {
+    float d = (float)x[order[i]], h = (float)y[order[i]];
+    if (group > 0 && d - sumD / group >= SHARP_SEGMENT_MIN_CM) {
+      pieceDistance[count] = sumD / group;
+      pieceHeight[count] = sumH / group;
+      count++;
+      sumD = sumH = 0;
+      group = 0;
+    }
+    sumD += d;
+    sumH += h;
+    group++;
+  }
+  pieceDistance[count] = sumD / group;
+  pieceHeight[count] = sumH / group;
+  count++;
+  if (count < SHARP_PIECEWISE_MIN_POINTS) return false;
+  for (int i = 1; i < count; i++) {
+    float s = (pieceHeight[i] - pieceHeight[i - 1]) / (pieceDistance[i] - pieceDistance[i - 1]);
+    float physical = s * HEIGHT_MOUNT_SLOPE;
+    if (physical < slopeMin || physical > slopeMax) return false;
+  }
+  pieceCount = count;
+  return true;
+}
+
+// Height on the line through the two nearest knots (end segments extended).
+static float pieceValue(float distanceCm) {
+  int i = 1;
+  while (i < pieceCount - 1 && distanceCm > pieceDistance[i]) i++;
+  float d0 = pieceDistance[i - 1], d1 = pieceDistance[i];
+  float h0 = pieceHeight[i - 1], h1 = pieceHeight[i];
+  return h0 + (h1 - h0) * (distanceCm - d0) / (d1 - d0);
+}
+
 // Height: cm = slope * distance + intercept. Without points the saved
 // single-point offset is used.
 static void rebuildHeightModel() {
@@ -547,11 +622,23 @@ static void rebuildHeightModel() {
     y[i] = heightPoints[i].referenceCm;
   }
   LinearModel m = {MODEL_DEFAULT, HEIGHT_MOUNT_SLOPE, heightOffsetCm, NAN};
+  bool sharp = heightSource == HEIGHT_SHARP;
+  float slopeMin = sharp ? SHARP_SLOPE_MIN : HEIGHT_SLOPE_MIN;
+  float slopeMax = sharp ? SHARP_SLOPE_MAX : HEIGHT_SLOPE_MAX;
+  pieceCount = 0;
   double slope, intercept;
   bool fitted = n >= 2 && referenceSpan(y, n) >= HEIGHT_MIN_SPAN_CM && fitLine(x, y, n, slope, intercept);
   double physical = fitted ? slope * HEIGHT_MOUNT_SLOPE : 0;  // > 0 when the sign is right
-  if (fitted && physical >= HEIGHT_SLOPE_MIN && physical <= HEIGHT_SLOPE_MAX) {
+  if (fitted && physical >= slopeMin && physical <= slopeMax) {
     m = {MODEL_REGRESSION, (float)slope, (float)intercept, fitRmse(x, y, n, slope, intercept)};
+    if (sharp && n >= SHARP_PIECEWISE_MIN_POINTS && buildPieces(x, y, n, slopeMin, slopeMax)) {
+      double sum = 0;
+      for (int i = 0; i < n; i++) {
+        double e = pieceValue((float)x[i]) - y[i];
+        sum += e * e;
+      }
+      m = {MODEL_PIECEWISE, (float)slope, (float)intercept, (float)sqrt(sum / n)};
+    }
   } else if (n >= 1) {
     // Fixed physical slope, offset = mean of what each point asks for.
     double sum = 0;
@@ -767,6 +854,7 @@ static float readDistanceCm() {
 
 static float distanceToHeightCm(float distanceCm) {
   if (isnan(distanceCm)) return NAN;
+  if (heightModel.type == MODEL_PIECEWISE && pieceCount >= SHARP_PIECEWISE_MIN_POINTS) return pieceValue(distanceCm);
   return heightModel.slope * distanceCm + heightModel.intercept;
 }
 
@@ -1076,7 +1164,10 @@ static void updateLeds() {
 // ---------------------------------------------------------------------------
 
 static const char* modelName(uint8_t type) {
-  return type == MODEL_REGRESSION ? "regression" : type == MODEL_SINGLE ? "single" : "default";
+  return type == MODEL_PIECEWISE    ? "piecewise"
+         : type == MODEL_REGRESSION ? "regression"
+         : type == MODEL_SINGLE     ? "single"
+                                    : "default";
 }
 
 static void printStatus() {
@@ -1113,6 +1204,10 @@ static uint8_t calWeight(float referenceKg, bool single) {
   long counts = raw - zeroOffset;
   float factor = counts / referenceKg;
   if (fabsf(factor) < 1) return CAL_ERR_NO_LOAD;
+  if (!single) {
+    float ratio = factor / calFactor;
+    if (!(ratio >= WEIGHT_POINT_MIN_RATIO && ratio <= WEIGHT_POINT_MAX_RATIO)) return CAL_ERR_BAD_POINT;
+  }
   if (single) {
     calFactor = factor;
     factorCalibrated = true;
@@ -1256,6 +1351,7 @@ static void printCalResult(uint8_t result) {
     case CAL_ERR_NO_LOAD: Serial.println("no load detected, tare first and put the weight on"); break;
     case CAL_ERR_BAD_ARG: Serial.println("reference / point out of range"); break;
     case CAL_ERR_FULL: Serial.println("all point slots used, delete one first (xw / xh)"); break;
+    case CAL_ERR_BAD_POINT: Serial.println("point far off the calibrated factor: tare with the platform empty, then retry"); break;
     case CAL_ERR_NO_HEIGHT_SENSOR: Serial.println("no height sensor"); break;
     default: Serial.println("height sensor gives no stable reading"); break;
   }
@@ -1369,6 +1465,7 @@ void setup() {
   }
 
   setupHeightSensor();
+  rebuildHeightModel();  // the Sharp limits / piecewise model depend on the detected sensor
   setupBle();
   enterState(STATE_EMPTY);
   printStatus();
