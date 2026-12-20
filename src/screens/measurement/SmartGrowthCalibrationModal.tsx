@@ -14,6 +14,7 @@ import { colors, radius, spacing, typography } from '../../theme';
 import { useDeviceSession } from '../../features/device/useDeviceSession';
 import {
   getSmartGrowthDeviceInfo,
+  smartGrowthSendsDistance,
   type SmartGrowthCalibrationState,
   type SmartGrowthModelState,
 } from '../../features/device/smartGrowth';
@@ -373,6 +374,19 @@ export function SmartGrowthCalibrationModal({ visible, onClose }: SmartGrowthCal
 
   const runAdjust = async (action: CalibrationAction, label: string) => {
     if (busy) {
+      return;
+    }
+    // Firmware >= 2.6 expects a reference distance here, not a body height:
+    // sending a height would corrupt its distance calibration.
+    const firmware = getSmartGrowthDeviceInfo(bleId ?? '')?.firmwareVersion;
+    if (
+      (action.type === 'height' || action.type === 'add_height_point') &&
+      smartGrowthSendsDistance(firmware)
+    ) {
+      Alert.alert(
+        'Kalibrasi tinggi tidak tersedia',
+        'Alat ini mengirim jarak. Atur "Tinggi sensor" di halaman Perangkat, bukan kalibrasi tinggi.',
+      );
       return;
     }
     setAdjusting(action.type);

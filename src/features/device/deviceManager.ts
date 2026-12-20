@@ -33,6 +33,7 @@ import {
   getSmartGrowthDeviceInfo,
   isSmartGrowthName,
 } from './smartGrowth';
+import { loadSensorHeight } from './sensorHeightStore';
 
 // BLE lifecycle lives here (app-wide), not inside a screen, so readings keep
 // flowing after the operator leaves the device screen. One phone : one device.
@@ -496,6 +497,8 @@ async function connectDeviceOnce(
     if (deviceIsS400 && deviceName !== fallbackName) {
       await loadS400BindKey(device.id).catch(() => null);
     }
+    // Before the first frame, which needs it to turn a distance into a height.
+    await loadSensorHeight(device.id);
     const monitorKind = deviceIsS400 ? null : await startMonitoringWeightScale(device);
     markConnected(deviceId, deviceName);
 

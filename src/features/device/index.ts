@@ -6,5 +6,7 @@ export * from './deviceManager';
 export * from './bindKey';
 export * from './bindKeyStore';
 export * from './smartGrowth';
+export * from './sensorHeight';
+export * from './sensorHeightStore';
 export * from './deviceRegistryPayload';
 export * from './lastDeviceStore';

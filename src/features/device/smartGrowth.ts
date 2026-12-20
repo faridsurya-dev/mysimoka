@@ -2,6 +2,7 @@
 import type { Device, Subscription } from 'react-native-ble-plx';
 import { base64ToBytes, bytesToBase64, bytesToHex, readUInt16LE } from './bytes';
 import { setLatestReading, setSensorStatus } from './deviceSession';
+import { getSensorHeightCm, heightFromDistance } from './sensorHeight';
 
 // SmartGrowth (MySimoka height + weight station) custom GATT protocol.
 // Spec: docs/ble-smartgrowth-protocol.md — keep both in sync.
@@ -24,6 +25,8 @@ export const SMARTGROWTH_FLAGS = {
   heightPresent: 0x02,
   stable: 0x04,
   batteryPresent: 0x08,
+  /** Distance sensor -> head instead of a height (firmware >= 2.6). */
+  distancePresent: 0x10,
 } as const;
 
 export const SMARTGROWTH_COMMANDS = {
@@ -66,6 +69,8 @@ export type SmartGrowthMeasurement = {
   /** null when absent or outside SMARTGROWTH_RANGES. */
   weightKg: number | null;
   heightCm: number | null;
+  /** Distance from the sensor to the head in cm (firmware >= 2.6), else null. */
+  distanceCm: number | null;
   stable: boolean;
   sequence: number;
   batteryPct: number | null;
@@ -82,7 +87,8 @@ export function isSmartGrowthName(name: string | null | undefined) {
 /**
  * Parses a Measurement frame (little-endian):
  * [0] flags u8 | [1-2] weight u16 (0.01 kg) | [3-4] height u16 (0.1 cm)
- * | [5-6] sequence u16 | [7] battery % u8 (optional).
+ * | [5-6] sequence u16 | [7] battery % u8 (optional)
+ * | [7 or 8] distance u16 (0.1 cm, optional, after the battery).
  */
 export function parseSmartGrowthMeasurement(bytes: Uint8Array): SmartGrowthMeasurement | null {
   if (bytes.length < 7) {
@@ -109,10 +115,16 @@ export function parseSmartGrowthMeasurement(bytes: Uint8Array): SmartGrowthMeasu
     heightCandidate >= SMARTGROWTH_RANGES.heightCm.min &&
     heightCandidate <= SMARTGROWTH_RANGES.heightCm.max;
   const battery = batteryPresent ? bytes[7] : null;
+  const distanceOffset = (flags & SMARTGROWTH_FLAGS.batteryPresent) !== 0 ? 8 : 7;
+  const distanceRaw =
+    (flags & SMARTGROWTH_FLAGS.distancePresent) !== 0 && bytes.length >= distanceOffset + 2
+      ? readUInt16LE(bytes, distanceOffset)
+      : NOT_PRESENT_U16;
 
   return {
     weightKg: weightInRange ? weightCandidate : null,
     heightCm: heightInRange ? heightCandidate : null,
+    distanceCm: distanceRaw !== NOT_PRESENT_U16 ? distanceRaw / 10 : null,
     stable: (flags & SMARTGROWTH_FLAGS.stable) !== 0,
     sequence,
     batteryPct: battery !== null && battery <= 100 ? battery : null,
@@ -120,6 +132,26 @@ export function parseSmartGrowthMeasurement(bytes: Uint8Array): SmartGrowthMeasu
     heightOutOfRange: heightCandidate !== null && !heightInRange,
     rawHex: bytesToHex(bytes),
   };
+}
+
+/**
+ * Fills in the body height for units that report a distance. Unchanged when the
+ * unit sent a height itself, or without a distance / known sensor height.
+ */
+export function withHeightFromDistance(
+  measurement: SmartGrowthMeasurement,
+  sensorHeightCm: number | null,
+): SmartGrowthMeasurement {
+  if (measurement.heightCm !== null) {
+    return measurement;
+  }
+  const heightCm = heightFromDistance(sensorHeightCm, measurement.distanceCm);
+  if (heightCm === null) {
+    return measurement;
+  }
+  const inRange =
+    heightCm >= SMARTGROWTH_RANGES.heightCm.min && heightCm <= SMARTGROWTH_RANGES.heightCm.max;
+  return { ...measurement, heightCm: inRange ? heightCm : null, heightOutOfRange: !inRange };
 }
 
 export function parseSmartGrowthMeasurementBase64(base64Value: string) {
@@ -493,6 +525,12 @@ export function getSmartGrowthDeviceInfo(deviceId: string) {
   return deviceInfoById.get(deviceId) ?? null;
 }
 
+/** Firmware >= 2.6 reports (and calibrates) a distance instead of a body height. */
+export function smartGrowthSendsDistance(firmwareVersion: string | null | undefined) {
+  const [major, minor] = (firmwareVersion ?? '').split('.').map(Number);
+  return major > 2 || (major === 2 && minor >= 6);
+}
+
 export function isSmartGrowthActive(deviceId: string | null) {
   return !!deviceId && subscriptionsByDevice.has(deviceId);
 }
@@ -540,7 +578,8 @@ export async function startSmartGrowthMonitor(
         if (error || !characteristic?.value) {
           return;
         }
-        const measurement = parseSmartGrowthMeasurementBase64(characteristic.value);
+        const parsed = parseSmartGrowthMeasurementBase64(characteristic.value);
+        const measurement = parsed && withHeightFromDistance(parsed, getSensorHeightCm(device.id));
         onFrame?.(measurement, characteristic.value);
         if (!measurement) {
           return;
@@ -551,6 +590,7 @@ export async function startSmartGrowthMonitor(
         setLatestReading({
           weightKg: measurement.weightKg,
           heightCm: measurement.heightCm,
+          distanceCm: measurement.distanceCm,
           stable: measurement.stable,
           source: 'smartgrowth',
           rawHex: measurement.rawHex,

@@ -24,6 +24,8 @@ export type DeviceSessionSnapshot = {
   /** Latest height (SmartGrowth station only). */
   latestHeightCm: number | null;
   latestHeightAt: string | null;
+  /** Latest distance sensor -> head (SmartGrowth firmware >= 2.6). */
+  latestDistanceCm: number | null;
   /** True when the latest reading is final (safe to auto-fill). */
   latestReadingStable: boolean;
   latestReadingAt: string | null;
@@ -41,6 +43,7 @@ const EMPTY_READING = {
   latestWeightAt: null,
   latestHeightCm: null,
   latestHeightAt: null,
+  latestDistanceCm: null,
   latestReadingStable: false,
   latestReadingAt: null,
   latestReadingSource: null,
@@ -145,6 +148,7 @@ const SAME_READING_REFRESH_MS = 1000;
 export type DeviceReading = {
   weightKg?: number | null;
   heightCm?: number | null;
+  distanceCm?: number | null;
   stable: boolean;
   source: DeviceReadingSource;
   rawHex?: string | null;
@@ -155,6 +159,10 @@ export type DeviceReading = {
 export function setLatestReading(reading: DeviceReading) {
   const weightKg = reading.weightKg ?? null;
   const heightCm = reading.heightCm ?? null;
+  const distanceCm = reading.distanceCm ?? null;
+  // A SmartGrowth frame is the whole measurement: no height means it was not
+  // measured, so the previous child's height must not be kept.
+  const isWholeMeasurement = reading.source === 'smartgrowth';
   if (weightKg === null && heightCm === null) {
     return;
   }
@@ -164,7 +172,8 @@ export function setLatestReading(reading: DeviceReading) {
   const previousAt = snapshot.latestReadingAt ? Date.parse(snapshot.latestReadingAt) : 0;
   const isSame =
     (weightKg === null || snapshot.latestWeightKg === weightKg) &&
-    (heightCm === null || snapshot.latestHeightCm === heightCm) &&
+    ((heightCm === null && !isWholeMeasurement) || snapshot.latestHeightCm === heightCm) &&
+    snapshot.latestDistanceCm === distanceCm &&
     snapshot.latestReadingStable === reading.stable;
   if (isSame && Date.now() - previousAt < SAME_READING_REFRESH_MS) {
     return;
@@ -175,8 +184,10 @@ export function setLatestReading(reading: DeviceReading) {
     ...snapshot,
     latestWeightKg: weightKg ?? snapshot.latestWeightKg,
     latestWeightAt: weightKg !== null ? now : snapshot.latestWeightAt,
-    latestHeightCm: heightCm ?? snapshot.latestHeightCm,
-    latestHeightAt: heightCm !== null ? now : snapshot.latestHeightAt,
+    latestHeightCm: isWholeMeasurement ? heightCm : heightCm ?? snapshot.latestHeightCm,
+    latestHeightAt:
+      heightCm !== null ? now : isWholeMeasurement ? null : snapshot.latestHeightAt,
+    latestDistanceCm: distanceCm,
     latestReadingStable: reading.stable,
     latestReadingAt: now,
     latestReadingSource: reading.source,

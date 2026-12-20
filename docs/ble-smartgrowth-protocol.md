@@ -90,9 +90,21 @@ Flags:
 | 1 | height ada (unit tanpa sensor tinggi: selalu 0) |
 | 2 | **stabil/final** — aplikasi hanya mengisi otomatis bila bit ini 1 |
 | 3 | battery ada (byte 7 valid) |
-| 4–7 | cadangan, kirim 0 (aplikasi mengabaikan) |
+| 4 | jarak ada (firmware ≥ 2.6), lihat di bawah |
+| 5–7 | cadangan, kirim 0 (aplikasi mengabaikan) |
 
 Field yang bit-nya 0 diabaikan aplikasi (isi `0x0000` atau `0xFFFF`, disarankan `0xFFFF`).
+
+### Jarak dan tinggi sensor (firmware ≥ 2.6)
+
+Firmware mengirim jarak sensor ke kepala, bukan tinggi: `height` = `0xFFFF`, bit4 = 1, dan jarak
+u16 (cm × 10) di byte 7, atau byte 8 bila ada baterai. Contoh `15 D6 0C FF FF 00 00 58 02`:
+stabil, 32,86 kg, jarak 60,0 cm.
+
+Aplikasi menghitung `tinggi = tinggi sensor - jarak`. Tinggi sensor (100–260 cm, dari permukaan
+pijakan, dikurangi tebal papan kepala bila dipakai) diisi di halaman Perangkat dan disimpan di HP
+per alat. Tanpa nilai itu atau tanpa jarak, hanya berat yang terisi. Kalibrasi tinggi (`0x21`,
+tambah titik tinggi) tidak boleh dikirim ke firmware ini, karena nilainya dibaca sebagai jarak.
 
 ### Contoh frame (dipakai juga sebagai vektor uji)
 

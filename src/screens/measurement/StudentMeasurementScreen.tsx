@@ -28,6 +28,7 @@ import {
 } from '../../features/device/deviceStatus';
 import { useDeviceSession } from '../../features/device/useDeviceSession';
 import { sendSmartGrowthControl } from '../../features/device/deviceManager';
+import { getSensorHeightCm } from '../../features/device/sensorHeight';
 import {
   isSmartGrowthName,
   SMARTGROWTH_COMMANDS,
@@ -844,6 +845,8 @@ export function StudentMeasurementScreen({
             latestWeightAt: deviceSession.latestWeightAt,
             latestHeightCm: deviceSession.latestHeightCm,
             latestHeightAt: deviceSession.latestHeightAt,
+            distanceCm: deviceSession.latestDistanceCm,
+            sensorHeightCm: getSensorHeightCm(deviceSession.connectedDeviceId ?? ''),
             stable: deviceSession.latestReadingStable,
             readingAt: deviceSession.latestReadingAt,
             sequence: deviceSession.latestSequence,

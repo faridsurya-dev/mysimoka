@@ -30,6 +30,7 @@ import {
   scanDevices,
   sendSmartGrowthControl,
   setAutoReconnectEnabled,
+  smartGrowthSendsDistance,
   subscribeWeightScaleDebugLog,
   useDeviceManager,
   useDeviceSession,
@@ -49,6 +50,7 @@ import { fetchCalibrationExtras, fetchDeviceCalibrationChecks } from '../../serv
 import { colors, radius, spacing, typography } from '../../theme';
 import { BluetoothAccessModal, type BluetoothAccessReason } from './BluetoothAccessModal';
 import { S400BindKeyPanel } from './S400BindKeyPanel';
+import { SensorHeightPanel } from './SensorHeightPanel';
 import { SensorStatusChecklist } from './SensorStatusChecklist';
 import { SmartGrowthCalibrationModal } from './SmartGrowthCalibrationModal';
 import { TechnicianPinModal } from './TechnicianPinModal';
@@ -164,6 +166,7 @@ export function DeviceManagerScreen({ onBack }: DeviceManagerScreenProps) {
       : null;
   const smartGrowthInfo =
     deviceKind === 'smartgrowth' ? getSmartGrowthDeviceInfo(deviceSession.connectedDeviceId ?? '') : null;
+  const usesDistance = smartGrowthSendsDistance(smartGrowthInfo?.firmwareVersion);
   const { autoReconnectEnabled } = useLastDeviceState();
   const [measurementLogs, setMeasurementLogs] = useState<string[]>([]);
   const [calibrationOpen, setCalibrationOpen] = useState(false);
@@ -591,6 +594,12 @@ export function DeviceManagerScreen({ onBack }: DeviceManagerScreenProps) {
                             Firmware {smartGrowthInfo.firmwareVersion}
                             {smartGrowthInfo.serial ? ` • SN ${smartGrowthInfo.serial}` : ''}
                           </Text>
+                        ) : null}
+                        {usesDistance ? (
+                          <SensorHeightPanel
+                            deviceId={device.id}
+                            distanceCm={deviceSession.latestDistanceCm}
+                          />
                         ) : null}
                         {calibrationStatus ? (
                           <CalibrationStatusNotice status={calibrationStatus} />
