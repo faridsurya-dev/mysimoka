@@ -33,6 +33,26 @@
  * height follows straight lines between neighbouring points (MODEL_PIECEWISE),
  * which also follows the curvature of the Sharp output.
  *
+ * 2.4.0: the standard Weight Scale service (0x181D) now carries the complete
+ * result, see docs/KONTRAK_BLE.md: BMI and height are added to Weight
+ * Measurement (0x2A9D), which is indicated once per measurement instead of
+ * every second; Weight Scale Feature (0x2A9E) and Device Information (0x180A)
+ * are added. The 519e... service (protocol version 1) is unchanged.
+ *
+ * 2.5.0: text monitor over BLE (Nordic UART Service), e.g. for the Android app
+ * "Serial Bluetooth Terminal": the same lines as the serial monitor. It only
+ * accepts the read-only commands i and l.
+ *
+ * 2.6.0: the device reports the DISTANCE from the sensor to the head board; the
+ * app computes the height (DISTANCE_OUTPUT 1). The "height" model, points and
+ * commands below then hold distances: reference = true distance in cm, with
+ * their own flash keys, so height points of older versions are kept but unused.
+ * Serial: kg=.. d=.. (d = calibrated). BLE: 519e0002 gets a distance field
+ * (FLAG_DISTANCE), its height field stays empty; 0x2A9D carries weight only.
+ * Sharp readings are the median of the last second: single readings jitter by
+ * several cm beyond ~50 cm, which never passed the stability window.
+ * New: pd <cm> [raw cm] adds a distance point, live or from a noted raw value.
+ *
  * Board: "ESP32 Dev Module" (ESP32 DevKit V1, ESP32-WROOM-32).
  * Libraries (Arduino Library Manager):
  *   - NimBLE-Arduino (h2zero) 2.x
@@ -55,6 +75,7 @@
  */
 
 #include <Arduino.h>
+#include <algorithm>
 #include <climits>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -101,7 +122,26 @@
 // geometry: sensor on the platform pointing up (height = distance + offset).
 #define HEIGHT_MOUNT_UP 0
 #define HEIGHT_MOUNT_DOWN 1
+// 1: report the calibrated distance, the app computes the height.
+// 0: report the height (as before 2.6.0).
+#define DISTANCE_OUTPUT 1
+#if DISTANCE_OUTPUT
+#define HEIGHT_MOUNT HEIGHT_MOUNT_UP  // true distance grows with the raw distance
+#define KEY_OFFSET "doffset"
+#define KEY_CALIBRATED "dcal"
+#define KEY_COUNT "dn"
+#define KEY_POINTS "dpts"
+#define LENGTH_NAME "distance"
+#define LENGTH_PREFIX "d"
+#else
 #define HEIGHT_MOUNT HEIGHT_MOUNT_DOWN
+#define KEY_OFFSET "hoffset"
+#define KEY_CALIBRATED "hcal"
+#define KEY_COUNT "hn"
+#define KEY_POINTS "hpts"
+#define LENGTH_NAME "height"
+#define LENGTH_PREFIX "h"
+#endif
 
 // Optional battery sense through a divider on an ADC1 pin. -1 = none.
 #define BATTERY_ADC_PIN -1
@@ -120,8 +160,10 @@
 // ---------------------------------------------------------------------------
 
 #define FW_MAJOR 2
-#define FW_MINOR 3
-#define FW_PATCH 1
+#define FW_MINOR 7
+#define FW_PATCH 3
+#define MANUFACTURER_NAME "MySimoka"
+#define MODEL_NUMBER "SmartGrowth"
 // Serial number in Device Info. Empty = "SG-" + last 3 bytes of the MAC.
 #define SERIAL_NUMBER ""
 
@@ -139,6 +181,19 @@
 #define SG_MODEL_UUID "519e0007-59fe-44b5-828f-34822e2361a9"
 
 // Status characteristic (read + notify), additive to protocol v1.
+// Standard Weight Scale service (Bluetooth SIG), docs/KONTRAK_BLE.md.
+#define WS_FLAG_BMI_HEIGHT 0x08     // SI units; BMI and height fields present
+#define WS_FEATURE_BMI (1UL << 2)
+#define WS_FEATURE_WEIGHT_0_1KG (3UL << 3)   // = WEIGHT_MODE_STEP_KG
+#define WS_FEATURE_HEIGHT_5MM (2UL << 7)     // = HEIGHT_MODE_STEP_CM
+#define WS_APPEARANCE 0x0C80        // generic weight scale
+
+// Nordic UART Service: text monitor, docs/KONTRAK_BLE.md.
+#define NUS_SERVICE_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_RX_UUID "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_TX_UUID "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_CHUNK 20  // fits a notification at the default MTU 23
+
 #define STATUS_VERSION 1
 #define ST_HX711_OK 0x01        // HX711 delivered a sample in the last second
 #define ST_HEIGHT_PRESENT 0x02  // a height sensor was detected at boot
@@ -152,6 +207,7 @@
 #define FLAG_HEIGHT 0x02
 #define FLAG_STABLE 0x04
 #define FLAG_BATTERY 0x08
+#define FLAG_DISTANCE 0x10  // u16 distance 0.1 cm appended after the battery byte (if any)
 
 #define CMD_TARE 0x01  // optional param u8: 0x01 = force (skip "platform empty" check)
 #define CMD_START 0x02
@@ -228,6 +284,10 @@
 #define SHARP_SLOPE_MIN 0.5f
 #define SHARP_SLOPE_MAX 2.0f
 #define SHARP_PIECEWISE_MIN_POINTS 3
+// The Sharp sensor refreshes its output every ~40 ms.
+#define SHARP_SAMPLE_MS 40
+#define SHARP_FILTER_SIZE 25
+#define SHARP_FILTER_MIN 10
 #define SHARP_SEGMENT_MIN_CM 5.0f  // neighbours closer than this (in distance) are merged
 // A weight point is accepted only when its counts per kg are within this ratio
 // of the calibrated factor (one load cell does not change its scale by 2x).
@@ -236,8 +296,13 @@
 
 #define WEIGHT_MIN_KG 2.0f
 #define WEIGHT_MAX_KG 200.0f
+#if DISTANCE_OUTPUT
+#define HEIGHT_MIN_CM 15.0f
+#define HEIGHT_MAX_CM 200.0f
+#else
 #define HEIGHT_MIN_CM 45.0f
 #define HEIGHT_MAX_CM 220.0f
+#endif
 
 // Measuring
 #define PERSON_KG 2.0f         // measuring starts above this
@@ -250,16 +315,19 @@
 #define HEIGHT_STABLE_TOL_CM 2.0f  // VL53L0X high-accuracy noise is a few mm; 0.5 cm rarely held
 #define MEASURING_NOTIFY_MS 200    // <= 5 Hz
 #define HOLD_REPEAT_MS 1000        // repeat the held result at most 1x/s
-#define HEIGHT_TIMEOUT_MS 5000     // then send weight only
+#define HEIGHT_TIMEOUT_MS 3000     // then send weight only
 #define HX711_TIMEOUT_MS 1000
 #define DISTANCE_FRESH_MS 1000  // an older distance is no longer used as height
-// After hold the result is refined for this long, then frozen: the held weight
-// becomes the most frequent value (mode, in WEIGHT_MODE_STEP_KG bins) of every
-// sample in that time, so sway and leaning do not pull it like a mean would, and
-// a new stable height replaces the held one and restarts the period (the head
-// board is often still being adjusted). Later changes (board lifted away,
-// child stepping off) never touch the result.
-#define HOLD_REFINE_MS 5000
+// After hold the result is refined for HOLD_REFINE_MS, then frozen: the held
+// weight becomes the most frequent value (mode, in WEIGHT_MODE_STEP_KG bins) of
+// every sample in that time, so sway and leaning do not pull it like a mean
+// would. The held height follows the sensor; only a real move of the head board
+// (> HOLD_RESTART_CM) restarts the period, and never beyond HOLD_MAX_MS after
+// hold: Sharp noise used to restart it forever, so no final result was sent.
+// Later changes (board lifted away, child stepping off) never touch the result.
+#define HOLD_REFINE_MS 2000
+#define HOLD_MAX_MS 5000
+#define HOLD_RESTART_CM 3.0f
 #define HOLD_REFINE_MAX_KG 3.0f  // samples further off are ignored (stepping off, leaning)
 #define HOLD_REFINE_CM 0.5f
 #define WEIGHT_MODE_STEP_KG 0.1f  // mode bin; the held weight is the bin centre
@@ -292,6 +360,7 @@ bool weightCalibrated = false;  // factor or points: the weight is calibrated
 bool heightCalibrated = false;
 bool zeroSet = false;
 unsigned long lastDistanceMs = 0;
+long lastWeightRaw = 0;  // last HX711 sample, before tare and filter
 
 // Training points of the sensor stabiliser (saved in flash).
 struct WeightPoint {
@@ -324,6 +393,7 @@ NimBLECharacteristic* sgMeasurementChar = nullptr;
 NimBLECharacteristic* sgStatusChar = nullptr;
 NimBLECharacteristic* sgCalibrationChar = nullptr;
 NimBLECharacteristic* sgModelChar = nullptr;
+NimBLECharacteristic* nusTxChar = nullptr;
 
 // Calibration command handed from the BLE task to loop() (one at a time).
 static portMUX_TYPE calCmdMux = portMUX_INITIALIZER_UNLOCKED;
@@ -340,6 +410,9 @@ bool calBusy = false;
 
 volatile bool clientConnected = false;
 volatile bool clientJustConnected = false;
+volatile bool weightScaleSubscribed = false;  // client enabled indications on 0x2A9D
+volatile bool monitorSubscribed = false;      // client reads the text monitor
+volatile char monitorCommand = 0;             // i or l, handled in loop()
 volatile bool tareRequested = false;
 volatile bool startRequested = false;
 volatile bool measuringEnabled = true;
@@ -351,6 +424,8 @@ unsigned long lastMeasuringNotifyMs = 0;
 unsigned long lastHoldNotifyMs = 0;
 unsigned long holdRefineSinceMs = 0;
 bool holdRefining = false;
+float holdRestartHeightCm = NAN;  // held height when the refine period (re)started
+bool weightScaleSent = false;  // this measurement was already indicated on 0x2A9D
 // Histogram of the held weight while refining: bin i = holdModeBase + i steps.
 uint16_t holdWeightBins[WEIGHT_MODE_BINS];
 long holdModeBase = 0;
@@ -372,6 +447,22 @@ bool distancePending = false;  // new distance not yet pushed into the height wi
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+// Prints a line on Serial and on the BLE text monitor. Call from loop() only.
+static void monitorPrintf(const char* format, ...) {
+  char line[256];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(line, sizeof(line), format, args);
+  va_end(args);
+  Serial.print(line);
+  if (!nusTxChar || !clientConnected || !monitorSubscribed) return;
+  size_t length = strlen(line);
+  for (size_t i = 0; i < length; i += NUS_CHUNK) {
+    nusTxChar->setValue((const uint8_t*)line + i, min((size_t)NUS_CHUNK, length - i));
+    nusTxChar->notify();
+  }
+}
 
 static void ledWrite(int pin, bool on) {
   if (pin >= 0) digitalWrite(pin, on ? HIGH : LOW);
@@ -477,9 +568,10 @@ static void enterState(State next) {
   if (next != STATE_HOLD) {
     heldWeightKg = NAN;
     heldHeightCm = NAN;
+    weightScaleSent = false;
   }
   const char* names[] = { "empty", "measuring", "hold" };
-  Serial.printf("state: %s\n", names[next]);
+  monitorPrintf("state: %s\n", names[next]);
 }
 
 // ---------------------------------------------------------------------------
@@ -536,35 +628,27 @@ static float referenceSpan(const double* y, uint8_t n) {
   return (float)(hi - lo);
 }
 
-// Weight: kg = slope * (raw - zero) + intercept. Without points the saved
-// single factor is used (also the value from firmware before 2.3.0).
-// The tare point (0 counts = 0 kg, true by definition of the tare) is part of
-// the regression as an anchor: without it, points only from heavy loads (e.g.
-// adults 46-92 kg) let the line drift at the light end where children are
-// (10 kg read as 9.5 in a test with real data; with the anchor 9.9).
+// Weight: kg = slope * (raw - zero). Without points the saved single factor is
+// used (also the value from firmware before 2.3.0).
+// Least squares through the tare point: 0 counts = 0 kg by definition of the
+// tare, so the pole and other fixed parts only move the zero and an empty
+// platform reads 0 after a tare. The intercept stays 0 (it is still part of
+// the Model characteristic).
 static void rebuildWeightModel() {
   uint8_t n = weightPointCount;
-  double x[MAX_CAL_POINTS + 1], y[MAX_CAL_POINTS + 1];
+  double x[MAX_CAL_POINTS], y[MAX_CAL_POINTS];
+  double sxx = 0, sxy = 0;
   for (int i = 0; i < n; i++) {
     x[i] = weightPoints[i].counts;
     y[i] = weightPoints[i].referenceKg;
-  }
-  x[n] = 0;  // tare anchor, only used by the regression
-  y[n] = 0;
-  LinearModel m = { MODEL_DEFAULT, 1.0f / calFactor, 0, NAN };
-  // Through the tare point (0 counts = 0 kg): slope = sum(xy) / sum(xx).
-  double sxx = 0, sxy = 0;
-  for (int i = 0; i < n; i++) {
     sxx += x[i] * x[i];
     sxy += x[i] * y[i];
   }
-  double originSlope = sxx > 0 ? sxy / sxx : 0;
-  double slope, intercept;
-  if (n >= 2 && referenceSpan(y, n) >= WEIGHT_MIN_SPAN_KG && fitLine(x, y, n + 1, slope, intercept) && slope * originSlope > 0) {
-    // RMSE over the real points only (what the app shows per point).
-    m = { MODEL_REGRESSION, (float)slope, (float)intercept, fitRmse(x, y, n, slope, intercept) };
-  } else if (n >= 1 && originSlope != 0) {
-    m = { MODEL_SINGLE, (float)originSlope, 0, fitRmse(x, y, n, originSlope, 0) };
+  LinearModel m = { MODEL_DEFAULT, 1.0f / calFactor, 0, NAN };
+  double slope = sxx > 0 ? sxy / sxx : 0;
+  if (n >= 1 && slope != 0) {
+    bool spread = n >= 2 && referenceSpan(y, n) >= WEIGHT_MIN_SPAN_KG;
+    m = { (uint8_t)(spread ? MODEL_REGRESSION : MODEL_SINGLE), (float)slope, 0, fitRmse(x, y, n, slope, 0) };
   }
   weightModel = m;
   weightCalibrated = factorCalibrated || n > 0;
@@ -669,16 +753,16 @@ static void loadCalibration() {
   prefs.begin("smartgrowth", true);
   zeroOffset = prefs.getLong("zero", DEFAULT_ZERO_OFFSET);
   calFactor = prefs.getFloat("factor", DEFAULT_CAL_FACTOR);
-  heightOffsetCm = prefs.getFloat("hoffset", DEFAULT_HEIGHT_OFFSET_CM);
+  heightOffsetCm = prefs.getFloat(KEY_OFFSET, DEFAULT_HEIGHT_OFFSET_CM);
   factorCalibrated = prefs.getBool("calibrated", false);
-  offsetCalibrated = prefs.getBool("hcal", false);
+  offsetCalibrated = prefs.getBool(KEY_CALIBRATED, false);
   zeroSet = prefs.isKey("zero");
   weightPointCount = min((uint8_t)MAX_CAL_POINTS, prefs.getUChar("wn", 0));
-  heightPointCount = min((uint8_t)MAX_CAL_POINTS, prefs.getUChar("hn", 0));
+  heightPointCount = min((uint8_t)MAX_CAL_POINTS, prefs.getUChar(KEY_COUNT, 0));
   if (prefs.getBytes("wpts", weightPoints, sizeof(WeightPoint) * weightPointCount) != sizeof(WeightPoint) * weightPointCount) {
     weightPointCount = 0;
   }
-  if (prefs.getBytes("hpts", heightPoints, sizeof(HeightPoint) * heightPointCount) != sizeof(HeightPoint) * heightPointCount) {
+  if (prefs.getBytes(KEY_POINTS, heightPoints, sizeof(HeightPoint) * heightPointCount) != sizeof(HeightPoint) * heightPointCount) {
     heightPointCount = 0;
   }
   prefs.end();
@@ -691,13 +775,13 @@ static void saveCalibration() {
   prefs.begin("smartgrowth", false);
   prefs.putLong("zero", zeroOffset);
   prefs.putFloat("factor", calFactor);
-  prefs.putFloat("hoffset", heightOffsetCm);
+  prefs.putFloat(KEY_OFFSET, heightOffsetCm);
   prefs.putBool("calibrated", factorCalibrated);
-  prefs.putBool("hcal", offsetCalibrated);
+  prefs.putBool(KEY_CALIBRATED, offsetCalibrated);
   prefs.putUChar("wn", weightPointCount);
-  prefs.putUChar("hn", heightPointCount);
+  prefs.putUChar(KEY_COUNT, heightPointCount);
   if (weightPointCount) prefs.putBytes("wpts", weightPoints, sizeof(WeightPoint) * weightPointCount);
-  if (heightPointCount) prefs.putBytes("hpts", heightPoints, sizeof(HeightPoint) * heightPointCount);
+  if (heightPointCount) prefs.putBytes(KEY_POINTS, heightPoints, sizeof(HeightPoint) * heightPointCount);
   prefs.end();
 }
 
@@ -752,7 +836,8 @@ static int32_t hx711ReadRaw() {
 static float readWeightKg() {
   if (!hx711Ready()) return NAN;
   lastWeightReadyMs = millis();
-  return weightFromCounts(hx711ReadRaw() - zeroOffset);
+  lastWeightRaw = hx711ReadRaw();
+  return weightFromCounts(lastWeightRaw - zeroOffset);
 }
 
 static long readRawAverage(int samples) {
@@ -832,6 +917,28 @@ static void setupHeightSensor() {
   Serial.println("height: none (weight only)");
 }
 
+#if SHARP_ADC_PIN >= 0
+// Median output voltage over the last second. NAN when no new sample is due.
+static float readSharpVolts() {
+  static float ring[SHARP_FILTER_SIZE];
+  static uint8_t count = 0, index = 0;
+  static unsigned long lastSampleMs = 0;
+  if (count > 0 && millis() - lastSampleMs < SHARP_SAMPLE_MS) return NAN;
+  if (count > 0 && millis() - lastSampleMs > 1000) count = index = 0;  // old samples
+  lastSampleMs = millis();
+  uint32_t mv = 0;
+  for (int i = 0; i < 32; i++) mv += analogReadMilliVolts(SHARP_ADC_PIN);
+  ring[index] = mv / 32 / 1000.0f;
+  index = (index + 1) % SHARP_FILTER_SIZE;
+  if (count < SHARP_FILTER_SIZE) count++;
+  if (count < SHARP_FILTER_MIN) return NAN;
+  float sorted[SHARP_FILTER_SIZE];
+  memcpy(sorted, ring, sizeof(float) * count);
+  std::sort(sorted, sorted + count);
+  return sorted[count / 2];
+}
+#endif
+
 // Distance from the sensor to the head board in cm, NAN when invalid.
 static float readDistanceCm() {
   switch (heightSource) {
@@ -846,10 +953,8 @@ static float readDistanceCm() {
     case HEIGHT_SHARP:
       {
 #if SHARP_ADC_PIN >= 0
-        uint32_t mv = 0;
-        for (int i = 0; i < 32; i++) mv += analogReadMilliVolts(SHARP_ADC_PIN);
-        float v = mv / 32 / 1000.0f;
-        if (v < 0.4f) return NAN;  // beyond ~150 cm: nothing in range
+        float v = readSharpVolts();
+        if (isnan(v) || v < 0.4f) return NAN;  // beyond ~150 cm: nothing in range
         // Datasheet curve fit, valid 20-150 cm.
         float cm = 60.374f * powf(v, -1.16f);
         if (cm < 20.0f || cm > 150.0f) return NAN;
@@ -887,7 +992,7 @@ static int readBatteryPct() {
 static void notifyMeasurement(float weightKg, float heightCm, bool stable) {
   if (!clientConnected || !measuringEnabled) return;
 
-  uint8_t frame[8];
+  uint8_t frame[10];
   uint8_t flags = 0;
   uint16_t weightRaw = 0xFFFF;
   uint16_t heightRaw = 0xFFFF;
@@ -897,9 +1002,11 @@ static void notifyMeasurement(float weightKg, float heightCm, bool stable) {
     weightRaw = (uint16_t)lroundf(weightKg * 100.0f);
   }
   if (!isnan(heightCm) && heightCm >= HEIGHT_MIN_CM && heightCm <= HEIGHT_MAX_CM) {
-    flags |= FLAG_HEIGHT;
+    flags |= DISTANCE_OUTPUT ? FLAG_DISTANCE : FLAG_HEIGHT;
     heightRaw = (uint16_t)lroundf(heightCm * 10.0f);
   }
+  uint16_t distanceRaw = heightRaw;
+  if (DISTANCE_OUTPUT) heightRaw = 0xFFFF;
   if (stable && (flags & (FLAG_WEIGHT | FLAG_HEIGHT))) flags |= FLAG_STABLE;
 
   size_t length = 7;
@@ -908,6 +1015,10 @@ static void notifyMeasurement(float weightKg, float heightCm, bool stable) {
     flags |= FLAG_BATTERY;
     frame[7] = (uint8_t)battery;
     length = 8;
+  }
+  if (flags & FLAG_DISTANCE) {
+    frame[length++] = distanceRaw & 0xFF;
+    frame[length++] = distanceRaw >> 8;
   }
 
   frame[0] = flags;
@@ -921,14 +1032,42 @@ static void notifyMeasurement(float weightKg, float heightCm, bool stable) {
 
   sgMeasurementChar->setValue(frame, length);
   sgMeasurementChar->notify();
+}
 
-  // Standard Weight Scale (0x2A9D): final weight only, SI, 0.005 kg resolution.
-  if ((flags & FLAG_STABLE) && (flags & FLAG_WEIGHT)) {
-    uint16_t ws = (uint16_t)lroundf(weightKg / 0.005f);
-    uint8_t wsFrame[3] = { 0x00, (uint8_t)(ws & 0xFF), (uint8_t)(ws >> 8) };
-    weightMeasurementChar->setValue(wsFrame, sizeof(wsFrame));
-    weightMeasurementChar->indicate();
-  }
+// Standard Weight Measurement (0x2A9D), little-endian, SI units:
+//   [0] flags | [1-2] weight u16 0.005 kg
+//   and with a valid height: | [3-4] BMI u16 0.1 kg/m2 | [5-6] height u16 1 mm
+// Returns the length, 0 when the weight is not valid (nothing to send: many
+// readers show the "unsuccessful" value 0xFFFF as 327.675 kg).
+static size_t buildWeightScaleFrame(uint8_t* out, float weightKg, float heightCm) {
+  if (isnan(weightKg) || weightKg < WEIGHT_MIN_KG || weightKg > WEIGHT_MAX_KG) return 0;
+  uint16_t weightRaw = (uint16_t)lroundf(weightKg / 0.005f);
+  out[0] = 0;
+  out[1] = weightRaw & 0xFF;
+  out[2] = weightRaw >> 8;
+  if (isnan(heightCm) || heightCm < HEIGHT_MIN_CM || heightCm > HEIGHT_MAX_CM) return 3;
+  float heightM = heightCm / 100.0f;
+  uint16_t bmiRaw = (uint16_t)lroundf(weightKg / (heightM * heightM) * 10.0f);
+  uint16_t heightRaw = (uint16_t)lroundf(heightCm * 10.0f);
+  out[0] = WS_FLAG_BMI_HEIGHT;
+  out[3] = bmiRaw & 0xFF;
+  out[4] = bmiRaw >> 8;
+  out[5] = heightRaw & 0xFF;
+  out[6] = heightRaw >> 8;
+  return 7;
+}
+
+// Indicates the final result once per measurement. A phone that subscribes
+// while the child is still on the platform gets it then; after the child
+// steps off the result is dropped and never reaches the next child's record.
+static void sendWeightScaleResult() {
+  if (weightScaleSent || !clientConnected || !weightScaleSubscribed || !measuringEnabled) return;
+  uint8_t frame[7];
+  size_t length = buildWeightScaleFrame(frame, heldWeightKg, DISTANCE_OUTPUT ? NAN : heldHeightCm);
+  if (length == 0) return;
+  weightMeasurementChar->setValue(frame, length);
+  weightScaleSent = weightMeasurementChar->indicate();
+  monitorPrintf("BLE: result %s (%u bytes)\n", weightScaleSent ? "sent" : "send failed", (unsigned)length);
 }
 
 // 5 bytes: version, sensor flags, height sensor type, state, battery (0xFF = none).
@@ -1036,7 +1175,26 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
   void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
     clientConnected = false;
+    weightScaleSubscribed = false;
+    monitorSubscribed = false;
     NimBLEDevice::startAdvertising();
+  }
+};
+
+class WeightScaleCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& info, uint16_t subValue) override {
+    weightScaleSubscribed = (subValue & 0x02) != 0;  // bit 1 = indications
+  }
+};
+
+class MonitorCallbacks : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& info, uint16_t subValue) override {
+    monitorSubscribed = subValue != 0;
+  }
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    NimBLEAttValue value = c->getValue();
+    // Read-only commands; calibration stays on Serial and the 519e service.
+    if (value.size() > 0 && (value.data()[0] == 'i' || value.data()[0] == 'l')) monitorCommand = value.data()[0];
   }
 };
 
@@ -1121,6 +1279,23 @@ static void setupBle() {
   NimBLEService* ws = server->createService(NimBLEUUID((uint16_t)0x181D));
   weightMeasurementChar =
     ws->createCharacteristic(NimBLEUUID((uint16_t)0x2A9D), NIMBLE_PROPERTY::INDICATE);
+  weightMeasurementChar->setCallbacks(new WeightScaleCallbacks());
+  uint32_t feature = WS_FEATURE_WEIGHT_0_1KG;
+  if (!DISTANCE_OUTPUT && heightSource != HEIGHT_NONE) feature |= WS_FEATURE_BMI | WS_FEATURE_HEIGHT_5MM;
+  ws->createCharacteristic(NimBLEUUID((uint16_t)0x2A9E), NIMBLE_PROPERTY::READ)
+    ->setValue((uint8_t*)&feature, sizeof(feature));  // ESP32 is little-endian
+
+  char firmware[12];
+  snprintf(firmware, sizeof(firmware), "%d.%d.%d", FW_MAJOR, FW_MINOR, FW_PATCH);
+  NimBLEService* deviceInfo = server->createService(NimBLEUUID((uint16_t)0x180A));
+  const struct {
+    uint16_t uuid;
+    const char* text;
+  } infoTexts[] = { { 0x2A29, MANUFACTURER_NAME }, { 0x2A24, MODEL_NUMBER }, { 0x2A25, serial }, { 0x2A26, firmware } };
+  for (const auto& item : infoTexts) {
+    deviceInfo->createCharacteristic(NimBLEUUID(item.uuid), NIMBLE_PROPERTY::READ)
+      ->setValue((uint8_t*)item.text, strlen(item.text));
+  }
 
   NimBLEService* sg = server->createService(SG_SERVICE_UUID);
   sgMeasurementChar = sg->createCharacteristic(
@@ -1144,11 +1319,19 @@ static void setupBle() {
   memcpy(infoValue + 4, serial, serialLength);
   info->setValue(infoValue, 4 + serialLength);
 
+  NimBLEService* nus = server->createService(NUS_SERVICE_UUID);
+  nusTxChar = nus->createCharacteristic(NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic* nusRx =
+    nus->createCharacteristic(NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  nusTxChar->setCallbacks(new MonitorCallbacks());
+  nusRx->setCallbacks(new MonitorCallbacks());
+
   server->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   NimBLEAdvertisementData advData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.setAppearance(WS_APPEARANCE);
   advData.setName(name);
   advData.addServiceUUID(NimBLEUUID((uint16_t)0x181D));
   NimBLEAdvertisementData scanData;
@@ -1186,10 +1369,10 @@ static const char* modelName(uint8_t type) {
 
 static void printStatus() {
   const char* sources[] = { "none", "VL53L0X", "Sharp" };
-  Serial.printf("fw %d.%d.%d | zero=%ld weight=%s(%u) height=%s(%u) | sensor=%s | kg=%.2f d=%.1f h=%.1f | ble=%s\n",
+  monitorPrintf("fw %d.%d.%d | zero=%ld weight=%s(%u) %s=%s(%u) | sensor=%s | kg=%.2f raw=%.1f %s=%.1f | ble=%s\n",
                 FW_MAJOR, FW_MINOR, FW_PATCH, zeroOffset, modelName(weightModel.type), weightPointCount,
-                modelName(heightModel.type), heightPointCount,
-                sources[heightSource], lastWeightKg, lastDistanceCm,
+                LENGTH_NAME, modelName(heightModel.type), heightPointCount,
+                sources[heightSource], lastWeightKg, lastDistanceCm, DISTANCE_OUTPUT ? "d" : "h",
                 distanceToHeightCm(lastDistanceCm), clientConnected ? "connected" : "advertising");
 }
 
@@ -1209,10 +1392,11 @@ static uint8_t calTare() {
 // Adds a weight point (reference load on the platform) and refits. `single`
 // = the pre-2.3.0 one-point calibration: it replaces all weight points and
 // also becomes the saved factor used when every point is deleted.
-static uint8_t calWeight(float referenceKg, bool single) {
+// enteredCounts != 0: use these counts (raw minus tare) instead of measuring.
+static uint8_t calWeight(float referenceKg, bool single, long enteredCounts = 0) {
   if (isnan(referenceKg) || referenceKg <= 0 || referenceKg > WEIGHT_MAX_KG) return CAL_ERR_BAD_ARG;
   if (!single && weightPointCount >= MAX_CAL_POINTS) return CAL_ERR_FULL;
-  long raw = readRawAverage(20);
+  long raw = enteredCounts != 0 ? zeroOffset + enteredCounts : readRawAverage(20);
   if (raw == LONG_MIN) return CAL_ERR_HX711;
   lastCalMeasured = (int32_t)raw;
   long counts = raw - zeroOffset;
@@ -1235,12 +1419,13 @@ static uint8_t calWeight(float referenceKg, bool single) {
 }
 
 // Adds a height point (reference height under the head board) and refits.
-static uint8_t calHeight(float referenceCm, bool single) {
+// `rawCm` > 0 uses that noted sensor value instead of measuring now.
+static uint8_t calHeight(float referenceCm, bool single, float rawCm = 0) {
   if (isnan(referenceCm) || referenceCm <= 0 || referenceCm > CAL_HEIGHT_MAX_REF_CM) return CAL_ERR_BAD_ARG;
   if (heightSource == HEIGHT_NONE) return CAL_ERR_NO_HEIGHT_SENSOR;
   if (!single && heightPointCount >= MAX_CAL_POINTS) return CAL_ERR_FULL;
-  float sum = 0;
-  int got = 0;
+  float sum = rawCm * 20;
+  int got = rawCm > 0 ? 20 : 0;
   unsigned long start = millis();
   while (got < 20 && millis() - start < 5000) {
     float d = readDistanceCm();
@@ -1309,20 +1494,20 @@ static uint8_t calReset() {
 }
 
 static void printModels() {
-  Serial.printf("weight model %s: kg = %.8f * counts + %.3f, rmse %.3f kg, %u points\n",
+  monitorPrintf("weight model %s: kg = %.8f * counts + %.3f, rmse %.3f kg, %u points\n",
                 modelName(weightModel.type), weightModel.slope, weightModel.intercept, weightModel.rmse,
                 weightPointCount);
   for (int i = 0; i < weightPointCount; i++) {
     float predicted = weightFromCounts(weightPoints[i].counts);
-    Serial.printf("  w%d: counts %ld ref %.2f kg -> %.2f (%+.2f)\n", i, (long)weightPoints[i].counts,
+    monitorPrintf("  w%d: counts %ld ref %.2f kg -> %.2f (%+.2f)\n", i, (long)weightPoints[i].counts,
                   weightPoints[i].referenceKg, predicted, predicted - weightPoints[i].referenceKg);
   }
-  Serial.printf("height model %s: cm = %.4f * distance + %.2f, rmse %.2f cm, %u points\n",
+  monitorPrintf("%s model %s: cm = %.4f * raw + %.2f, rmse %.2f cm, %u points\n", LENGTH_NAME,
                 modelName(heightModel.type), heightModel.slope, heightModel.intercept, heightModel.rmse,
                 heightPointCount);
   for (int i = 0; i < heightPointCount; i++) {
     float predicted = distanceToHeightCm(heightPoints[i].distanceCm);
-    Serial.printf("  h%d: distance %.1f ref %.1f cm -> %.1f (%+.1f)\n", i, heightPoints[i].distanceCm,
+    monitorPrintf("  " LENGTH_PREFIX "%d: raw %.1f ref %.1f cm -> %.1f (%+.1f)\n", i, heightPoints[i].distanceCm,
                   heightPoints[i].referenceCm, predicted, predicted - heightPoints[i].referenceCm);
   }
 }
@@ -1382,13 +1567,17 @@ static void handleSerialCommand(String line) {
 
   // Two-letter commands: pw/ph <ref> add a point, xw/xh <index|*> delete.
   char sub = line.length() > 1 ? line.charAt(1) : 0;
+  if (sub == 'd') sub = 'h';  // pd/xd = ph/xh
   if ((cmd == 'p' || cmd == 'x') && (sub == 'w' || sub == 'h')) {
     String param = line.substring(2);
     param.trim();
     uint8_t result;
     if (cmd == 'p') {
       float reference = param.toFloat();
-      result = sub == 'w' ? calWeight(reference, false) : calHeight(reference, false);
+      int space = param.indexOf(' ');
+      float raw = space > 0 ? param.substring(space + 1).toFloat() : 0;
+      long counts = space > 0 ? param.substring(space + 1).toInt() : 0;
+      result = sub == 'w' ? calWeight(reference, false, counts) : calHeight(reference, false, raw);
       finishCalibration(sub == 'w' ? CMD_CAL_ADD_WEIGHT : CMD_CAL_ADD_HEIGHT, result);
     } else {
       int kind = sub == 'w' ? POINT_KIND_WEIGHT : POINT_KIND_HEIGHT;
@@ -1441,7 +1630,7 @@ static void handleSerialCommand(String line) {
       printModels();
       break;
     default:
-      Serial.println("commands: t | pw <kg> | ph <cm> | l | xw <i|*> | xh <i|*> | c <kg> | h <cm> | r | i");
+      Serial.println("commands: t | pw <kg> [counts] | pd <cm> [raw] | l | xw <i|*> | xd <i|*> | c <kg> | h <cm> | r | i");
   }
 }
 
@@ -1501,6 +1690,18 @@ void setup() {
 void loop() {
   pollSerial();
   updateLeds();
+
+  static bool loggedSubscribed = false;
+  if (weightScaleSubscribed != loggedSubscribed) {
+    loggedSubscribed = weightScaleSubscribed;
+    monitorPrintf("BLE: weight scale indications %s\n", loggedSubscribed ? "on" : "off");
+  }
+  if (monitorCommand != 0) {
+    char command = monitorCommand;
+    monitorCommand = 0;
+    if (command == 'i') printStatus();
+    else printModels();
+  }
 
   if (tareRequested) {
     tareRequested = false;
@@ -1600,7 +1801,8 @@ void loop() {
           for (int i = 0; i < weightCount; i++) holdModeAdd(weightWindow[i]);
           heldWeightKg = holdModeValue(windowAverage(weightWindow, weightCount));
           heldHeightCm = heightStable ? windowMode(heightWindow, heightCount, HEIGHT_MODE_STEP_CM) : NAN;
-          Serial.printf("hold: %.2f kg, %.1f cm\n", heldWeightKg, heldHeightCm);
+          holdRestartHeightCm = heldHeightCm;
+          monitorPrintf("hold: %.2f kg, " LENGTH_PREFIX "=%.1f cm\n", heldWeightKg, heldHeightCm);
           // Not flagged stable until the refine period ends (see STATE_HOLD).
           notifyMeasurement(heldWeightKg, heldHeightCm, false);
           lastHoldNotifyMs = millis();
@@ -1612,14 +1814,19 @@ void loop() {
       }
 
     case STATE_HOLD:
+      {
       if (weight < EMPTY_KG) {
         resetFilters();
         enterState(STATE_EMPTY);
         break;
       }
-      if (holdRefining && millis() - holdRefineSinceMs >= HOLD_REFINE_MS) {
+      // A full but unsteady height window = the head board is moving: wait for it
+      // (until HOLD_MAX_MS) instead of freezing the old height. Not when the
+      // sensor stopped reading: the window then only holds old samples.
+      bool heightSettled = !distanceFresh || heightCount < HEIGHT_WINDOW || windowStable(heightWindow, HEIGHT_WINDOW, heightCount, HEIGHT_STABLE_TOL_CM);
+      if (holdRefining && ((heightSettled && millis() - holdRefineSinceMs >= HOLD_REFINE_MS) || millis() - stateSinceMs >= HOLD_MAX_MS)) {
         holdRefining = false;
-        Serial.printf("hold final: %.2f kg (%u samples), %.1f cm\n", heldWeightKg,
+        monitorPrintf("hold final: %.2f kg (%u samples), " LENGTH_PREFIX "=%.1f cm\n", heldWeightKg,
                       holdWeightSamples, heldHeightCm);
         lastHoldNotifyMs = 0;  // send the final result now
       }
@@ -1634,10 +1841,11 @@ void loop() {
         }
         if (windowStable(heightWindow, HEIGHT_WINDOW, heightCount, HEIGHT_STABLE_TOL_CM)) {
           float mode = windowMode(heightWindow, heightCount, HEIGHT_MODE_STEP_CM);
-          if (isnan(heldHeightCm) || fabsf(mode - heldHeightCm) > HOLD_REFINE_CM) {
-            heldHeightCm = mode;
+          if (isnan(heldHeightCm) || fabsf(mode - heldHeightCm) > HOLD_REFINE_CM) heldHeightCm = mode;
+          if (isnan(holdRestartHeightCm) || fabsf(heldHeightCm - holdRestartHeightCm) > HOLD_RESTART_CM) {
+            holdRestartHeightCm = heldHeightCm;
             holdRefineSinceMs = millis();
-            Serial.printf("hold update: %.2f kg, %.1f cm\n", heldWeightKg, heldHeightCm);
+            monitorPrintf("hold update: %.2f kg, " LENGTH_PREFIX "=%.1f cm\n", heldWeightKg, heldHeightCm);
             lastHoldNotifyMs = 0;  // send the new height now
           }
         }
@@ -1650,12 +1858,18 @@ void loop() {
         notifyMeasurement(heldWeightKg, heldHeightCm, !holdRefining);
         lastHoldNotifyMs = millis();
       }
+      if (!holdRefining) sendWeightScaleResult();
       break;
+      }
   }
 
   static unsigned long lastLog = 0;
   if (millis() - lastLog > 1000) {
     lastLog = millis();
-    Serial.printf("kg=%.2f d=%.1f h=%.1f\n", weight, distanceFresh ? lastDistanceCm : NAN, height);
+#if DISTANCE_OUTPUT
+    monitorPrintf("kg=%.2f d=%.1f adc=%ld\n", weight, height, lastWeightRaw);
+#else
+    monitorPrintf("kg=%.2f d=%.1f h=%.1f adc=%ld\n", weight, distanceFresh ? lastDistanceCm : NAN, height, lastWeightRaw);
+#endif
   }
 }

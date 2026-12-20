@@ -15,6 +15,20 @@ Pin mengikuti PCB `Esp32_Sensorjarak`: HX711 DT 16 / SCK 4, Sharp GP2Y0A02 di GP
 2. Library Manager: **NimBLE-Arduino** 2.x, **VL53L0X** (Pololu, 1.3.x). HX711 dibaca langsung tanpa library (library HX711 umum macet selamanya bila HX711 tidak terpasang).
 3. Buka `smartgrowth.ino`, sesuaikan blok *Hardware configuration* dengan PCB, upload.
 
+## Perubahan sejak 2.3.1 (versi sekarang 2.7.3)
+
+Bila berbeda dengan bagian lain di bawah, bagian ini yang berlaku.
+
+- **Alat mengirim jarak, bukan tinggi (2.6+).** Aplikasi menghitung `tinggi = tinggi sensor - jarak`.
+  Perintah Serial `ph`/`xh` menjadi `pd <cm> [mentah]`/`xd`, dan acuannya jarak asli dalam cm.
+- **Berat tanpa konstanta (2.7.0):** `kg = slope x (raw - zero)`, jadi alat kosong terbaca 0 setelah tare.
+- **Baris Serial (2.7.0):** `kg=0.00 d=30.0 adc=1412987`; `adc` = satu sampel mentah HX711.
+- **Titik berat tanpa beban (2.7.1):** `pw <kg> <hitungan>`, hitungan = `adc - zero`.
+- **Hold lebih cepat (2.7.2, 2.7.3):** final 2 detik setelah hold, paling lama 5 detik. Sebelumnya
+  derau sensor jarak bisa menunda hasil final terus-menerus.
+
+Kalibrasi terakhir SG-14F13A: [berat](KALIBRASI_BERAT.md) dan [jarak](KALIBRASI_JARAK.md).
+
 ## Sensor tinggi
 
 `HEIGHT_SENSOR_AUTO` (default): VL53L0X di I2C dipakai bila terdeteksi; kalau tidak, Sharp

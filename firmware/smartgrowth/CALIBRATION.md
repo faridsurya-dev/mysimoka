@@ -8,6 +8,9 @@ Firmware 2.3+ (penstabil sensor): faktor/offset di bawah tetap dipakai selama be
 latih. Titik latih (regresi linier) juga tersimpan di NVS (`wn`/`wpts`, `hn`/`hpts`) dan bisa
 dilihat di aplikasi atau Serial `l`; update lewat `app.bin` di `0x10000` mempertahankannya.
 
+> Nilai SG-14F13A di bawah berasal dari firmware 2.2. Sejak 2026-12-20 alat memakai
+> [KALIBRASI_BERAT.md](KALIBRASI_BERAT.md) dan [KALIBRASI_JARAK.md](KALIBRASI_JARAK.md).
+
 ## SG-14F13A (prototipe, PCB Esp32_Sensorjarak)
 
 Tanggal: 2026-10-11, dikalibrasi di firmware 2.2.0, terpasang firmware 2.2.3 (tag `firmware-v2.2.3`).
